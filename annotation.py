@@ -7,6 +7,7 @@ from typing import Optional
 
 import cv2
 import numpy as np
+from tool_strip import ToolStrip
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QColor,
@@ -35,6 +36,8 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSlider,
+    QCheckBox,
+    QTabWidget,
     QSplitter,
     QSpinBox,
     QVBoxLayout,
@@ -49,6 +52,9 @@ from geometry import (
 )
 from modeling import predict_annotations
 from shortcuts import DEFAULT_SHORTCUTS
+from perspective import default_plan, PlaneMap
+from perspective_dialog import PerspectiveDialog
+from label_schema import validate_pose
 
 
 @dataclass
@@ -59,12 +65,18 @@ class Annotation:
     polygon: list[tuple[float, float]] = field(default_factory=list)
     angle: float = 0.0
     keypoint_visibility: list[int] = field(default_factory=list)
+    perspective_source: list[list[float]] = field(default_factory=list)
+    perspective_target: list[list[float]] = field(default_factory=list)
+    pose_closed: bool = True
+    calibration: dict | None = None
 
 
 @dataclass
 class AnnotationState:
     task: str
     annotations: list[Annotation]
+    pose_dims: int = 3
+    pose_count: int = 0
 
 
 @dataclass
@@ -75,6 +87,7 @@ class EditHistory:
     sample_label_path: Path | None = None
     undo: list[AnnotationState] = field(default_factory=list)
     redo: list[AnnotationState] = field(default_factory=list)
+    perspective_plan: dict | None = None
 
     @property
     def dirty(self) -> bool:
@@ -82,13 +95,13 @@ class EditHistory:
 
 
 def _closed_edges(
-    points: list[tuple[float, float]],
+    points: list[tuple[float, float]], closed: bool = True,
 ) -> list[tuple[tuple[float, float], tuple[float, float]]]:
     if len(points) < 2:
         return []
     return [
         (points[index], points[(index + 1) % len(points)])
-        for index in range(len(points))
+        for index in range(len(points) if closed else len(points) - 1)
     ]
 
 
@@ -260,6 +273,7 @@ class AnnotationCanvas(QWidget):
         self.image = image_rgb
         self.annotations = annotations
         self.source_points = source_points
+        self.show_source_guides = True
         self.task = "detect"
         self.selected_box = -1
         self.selection_locked = False
@@ -325,7 +339,7 @@ class AnnotationCanvas(QWidget):
         self.tool = tool
         self.setCursor(
             Qt.CursorShape.CrossCursor
-            if tool in ("point", "magic", "brush", "eraser")
+            if tool in ("point", "point_add", "point_move", "magic", "brush", "eraser")
             else Qt.CursorShape.ArrowCursor
         )
 
@@ -371,7 +385,7 @@ class AnnotationCanvas(QWidget):
                 point_color = QColor(75, 190, 255) if selected else QColor(45, 150, 195)
                 painter.setPen(QPen(point_color, 1))
                 for first, second in _closed_edges(
-                    [point for _, point in visible_points]
+                    [point for _, point in visible_points], annotation.pose_closed
                 ):
                     painter.drawLine(
                         self._image_to_widget(*first),
@@ -397,13 +411,24 @@ class AnnotationCanvas(QWidget):
                 for point in self._corner_handles(annotation):
                     painter.drawRect(QRectF(point.x() - 3.5, point.y() - 3.5, 7, 7))
 
-        if self.task_is_pose and 0 <= self.selected_box < len(self.annotations):
+        if self.show_source_guides and self.task_is_pose and 0 <= self.selected_box < len(self.annotations):
             painter.setPen(QPen(QColor(255, 210, 80), 1.5, Qt.PenStyle.DashLine))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            outline = [self._image_to_widget(float(x), float(y)) for x, y in self.source_points]
+            painter.drawPolygon(QPolygonF(outline))
             painter.setBrush(QColor(255, 210, 80))
             for index, point in enumerate(self.source_points):
                 location = self._image_to_widget(float(point[0]), float(point[1]))
                 painter.drawEllipse(location, 4, 4)
                 painter.drawText(location + QPointF(5, -5), f"S{index + 1}")
+
+        preview_edges = self._point_preview_edges()
+        if preview_edges:
+            painter.setPen(QPen(QColor(75, 190, 255), 1.5, Qt.PenStyle.DashLine))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            for first, second in preview_edges:
+                painter.drawLine(self._image_to_widget(*first), self._image_to_widget(*second))
+            painter.drawEllipse(self._cursor_pos, 4, 4)
 
         if self._draft_box is not None:
             painter.setPen(
@@ -411,25 +436,52 @@ class AnnotationCanvas(QWidget):
             )
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRect(self._image_rect_to_widget(self._draft_box))
-        cursor_image = self._widget_to_image(self._cursor_pos) if self._cursor_pos else None
-        if cursor_image is not None:
+        if self._cursor_pos is not None:
+            # Keep the full cosmetic stroke visible just inside the image boundary.
+            half = 0.5 / self.devicePixelRatioF()
+            dx = min(half, target_rect.width() / 2)
+            dy = min(half, target_rect.height() / 2)
+            bounds = target_rect.adjusted(dx, dy, -dx, -dy)
+            x = min(max(self._cursor_pos.x(), bounds.left()), bounds.right())
+            y = min(max(self._cursor_pos.y(), bounds.top()), bounds.bottom())
             crosshair_pen = QPen(self.crosshair_color, 1)
             crosshair_pen.setCosmetic(True)
             painter.setPen(crosshair_pen)
-            image_rect = self._fit_rect(image_rect)
-            painter.drawLine(
-                image_rect.left(), self._cursor_pos.y(),
-                image_rect.right(), self._cursor_pos.y(),
-            )
-            painter.drawLine(
-                self._cursor_pos.x(), image_rect.top(),
-                self._cursor_pos.x(), image_rect.bottom(),
-            )
+            painter.setClipRect(target_rect, Qt.ClipOperation.IntersectClip)
+            painter.drawLine(QPointF(bounds.left(), y), QPointF(bounds.right(), y))
+            painter.drawLine(QPointF(x, bounds.top()), QPointF(x, bounds.bottom()))
         painter.end()
+
+    def _point_preview_edges(self) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+        if (not self.task_is_pose or self.tool not in ("point", "point_add")
+                or self._drag_kind or self._cursor_pos is None
+                or not 0 <= self.selected_box < len(self.annotations)):
+            return []
+        cursor = self._widget_to_image(self._cursor_pos)
+        if cursor is None:
+            return []
+        annotation = self.annotations[self.selected_box]
+        points = [point for point in annotation.keypoints if point is not None]
+        if not points:
+            return []
+        edges = [(points[-1], cursor)]
+        if annotation.pose_closed and len(points) > 1:
+            edges.append((cursor, points[0]))
+        return edges
+
+    def _sync_pointer(self) -> None:
+        """Project the raw pointer for aiming without changing tool hit tests."""
+        if self._cursor_pos is not None:
+            point = self._widget_to_image_clamped(self._cursor_pos)
+            if self._draft_box is not None:
+                self._draft_box[2:] = point
+            self.pointer_position_changed.emit(point)
+        self.update()
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        self.update()
+        self._clamp_pan()
+        self._sync_pointer()
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -438,9 +490,11 @@ class AnnotationCanvas(QWidget):
 
     def _handle_mouse_press(self, event) -> None:
         self._cursor_pos = event.position()
-        self.pointer_position_changed.emit(self._widget_to_image(self._cursor_pos))
-        if event.button() == Qt.MouseButton.RightButton and self._draft_box is not None:
-            self._finish_draft_box(self._widget_to_image_clamped(event.position()))
+        self._sync_pointer()
+        if self._draft_box is not None and event.button() in (
+            Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton
+        ):
+            self._finish_draft_box()
             event.accept()
             return
         if event.button() == Qt.MouseButton.MiddleButton:
@@ -455,8 +509,13 @@ class AnnotationCanvas(QWidget):
         position = event.position()
         image_point = self._widget_to_image(position)
         if image_point is None:
-            handle = self._hit_box_handle(position) if self.tool == "box" else None
+            if self.tool != "box" or self.task == "segment":
+                return
+            # Only a real rotated handle can be dragged outside the picture.
+            # Projected clicks must not grab an existing box touching the edge.
+            handle = self._hit_box_handle(position)
             if handle is None or not self.annotations[handle[0]].angle:
+                self._start_draft_box(self._widget_to_image_clamped(position))
                 return
             image_point = self._widget_to_image_unbounded(position)
 
@@ -464,15 +523,15 @@ class AnnotationCanvas(QWidget):
             self._begin_segmentation_stroke(image_point)
             return
 
-        if self.task_is_pose and 0 <= self.selected_box < len(self.annotations):
+        if self.show_source_guides and self.task_is_pose and self.tool == "box" and 0 <= self.selected_box < len(self.annotations):
             source_handle = self._hit_source_point(position)
             if source_handle >= 0:
                 self._drag_kind = "source"
                 self._handle_index = source_handle
                 return
 
-        if self.tool == "point":
-            keypoint_hit = self._hit_keypoint(position)
+        if self.tool in ("point", "point_add", "point_move"):
+            keypoint_hit = self._hit_keypoint(position) if self.tool != "point_add" else None
             if keypoint_hit is not None:
                 previous = self.selected_box
                 self.selected_box, point_index = keypoint_hit
@@ -485,7 +544,7 @@ class AnnotationCanvas(QWidget):
                 self.changed.emit()
                 self.update()
                 return
-            box_index = self._hit_box(image_point)
+            box_index = self.selected_box if self.tool == "point_add" and self.selected_box >= 0 else self._hit_box(image_point)
             if box_index < 0 and self.selection_locked and self._hit_other_box(image_point):
                 return
             if box_index >= 0 and box_index != self.selected_box:
@@ -496,15 +555,19 @@ class AnnotationCanvas(QWidget):
                 self.changed.emit()
                 self.update()
                 return
-            if self.selected_box >= 0:
+            if self.selected_box >= 0 and self.tool != "point_move":
                 annotation = self.annotations[self.selected_box]
-                annotation.keypoints.append(
-                    (
-                        min(image_point[0], float(self.image.shape[1] - 1)),
-                        min(image_point[1], float(self.image.shape[0] - 1)),
-                    )
-                )
-                self.selected_keypoint = (self.selected_box, len(annotation.keypoints) - 1)
+                point = (min(image_point[0], float(self.image.shape[1] - 1)),
+                         min(image_point[1], float(self.image.shape[0] - 1)))
+                if None in annotation.keypoints:
+                    slot = annotation.keypoints.index(None)
+                    annotation.keypoints[slot] = point
+                    if slot < len(annotation.keypoint_visibility):
+                        annotation.keypoint_visibility[slot] = 2
+                else:
+                    slot = len(annotation.keypoints)
+                    annotation.keypoints.append(point)
+                self.selected_keypoint = (self.selected_box, slot)
                 self.changed.emit()
                 self.update()
             return
@@ -534,10 +597,6 @@ class AnnotationCanvas(QWidget):
             self.class_selected.emit(self.current_class_id)
             self.changed.emit()
             self.update()
-            return
-
-        if self._draft_box is not None:
-            self._finish_draft_box(image_point)
             return
 
         handle = self._hit_box_handle(position)
@@ -579,6 +638,9 @@ class AnnotationCanvas(QWidget):
         if self.selection_locked and self._hit_other_box(image_point):
             return
 
+        self._start_draft_box(image_point)
+
+    def _start_draft_box(self, image_point: tuple[float, float]) -> None:
         previous = self.selected_box
         self.selected_box = -1
         self.selection_locked = False
@@ -590,8 +652,7 @@ class AnnotationCanvas(QWidget):
             self.update()
             return
         self._drag_kind = "draw"
-        self._drag_start = QPointF(image_point[0], image_point[1])
-        self._draft_box = [image_point[0], image_point[1], *image_point]
+        self._draft_box = [*image_point, *image_point]
         self.changed.emit()
         self.update()
 
@@ -631,27 +692,21 @@ class AnnotationCanvas(QWidget):
         self.update()
 
     def mouseMoveEvent(self, event) -> None:
-        if self._drag_kind == "stroke":
-            self._paint_segmentation_stroke(self._widget_to_image_clamped(event.position()))
-            return
         self._cursor_pos = event.position()
-        self.pointer_position_changed.emit(self._widget_to_image(self._cursor_pos))
-        if not self._drag_kind:
-            if self._draft_box is not None and self.tool == "box":
-                self._draft_box[2:] = self._widget_to_image_clamped(event.position())
-            self.update()
-            return
         if self._drag_kind == "pan":
             self._pan = self._pan_origin + (event.position() - self._pan_start)
             self._clamp_pan()
-            self.update()
+        self._sync_pointer()
+        if self._drag_kind == "stroke":
+            self._paint_segmentation_stroke(self._widget_to_image_clamped(event.position()))
+            return
+        if self._drag_kind in ("", "pan", "draw"):
             return
         if self._drag_kind == "resize_rotated":
             image_point = self._widget_to_image_unbounded(event.position())
         else:
             image_point = self._widget_to_image(event.position())
         if image_point is None and self._drag_kind in (
-            "draw",
             "move",
             "resize",
             "keypoint",
@@ -668,9 +723,6 @@ class AnnotationCanvas(QWidget):
                 min(max(y, -float(height)), float(height) * 2),
             )
             self.source_points_changed.emit()
-        elif self._drag_kind == "draw":
-            start_x, start_y = self._drag_start.x(), self._drag_start.y()
-            self._draft_box = [start_x, start_y, x, y]
         elif self._drag_kind == "move":
             dx = x - self._drag_start.x()
             dy = y - self._drag_start.y()
@@ -759,12 +811,12 @@ class AnnotationCanvas(QWidget):
         self.changed.emit()
         self.update()
 
-    def _finish_draft_box(self, image_point: tuple[float, float]) -> None:
+    def _finish_draft_box(self) -> None:
         if self._draft_box is None:
             return
-        start_x, start_y = self._draft_box[:2]
-        left, right = sorted((start_x, image_point[0]))
-        top, bottom = sorted((start_y, image_point[1]))
+        start_x, start_y, end_x, end_y = self._draft_box
+        left, right = sorted((start_x, end_x))
+        top, bottom = sorted((start_y, end_y))
         if right - left >= 2 and bottom - top >= 2:
             previous = self.selected_box
             self.annotations.append(
@@ -794,7 +846,7 @@ class AnnotationCanvas(QWidget):
         action = next((name for name, sequence in configured.items()
                        if pressed == QKeySequence(sequence)), None)
         if action == "confirm_box" and self._draft_box is not None:
-            self._finish_draft_box(self._widget_to_image_clamped(self._cursor_pos or QPointF()))
+            self._finish_draft_box()
             return
         if action == "delete":
             self.delete_selected()
@@ -888,6 +940,7 @@ class AnnotationCanvas(QWidget):
         )
 
     def wheelEvent(self, event) -> None:
+        self._cursor_pos = event.position()
         delta = event.angleDelta().y()
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
             if not delta:
@@ -908,7 +961,7 @@ class AnnotationCanvas(QWidget):
             delta / 120 * 60,
         )
         self._clamp_pan()
-        self.update()
+        self._sync_pointer()
         event.accept()
 
     def _zoom_at(self, anchor: QPointF, delta: int) -> None:
@@ -932,14 +985,15 @@ class AnnotationCanvas(QWidget):
             self._clamp_pan()
         if self._zoom != old_zoom:
             self.zoom_changed.emit(self._zoom)
-            self.update()
+        self._sync_pointer()
 
     def mouseDoubleClickEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.MiddleButton:
             self._zoom = 1.0
             self._pan = QPointF()
             self.zoom_changed.emit(self._zoom)
-            self.update()
+            self._cursor_pos = event.position()
+            self._sync_pointer()
             event.accept()
             return
         super().mouseDoubleClickEvent(event)
@@ -1076,6 +1130,25 @@ class _PerspectivePreview(QLabel):
     def set_target_geometry(self, points: np.ndarray, width: int, height: int) -> None:
         self._target_points = np.asarray(points, dtype=np.float32).copy()
         self._target_size = (max(1, width), max(1, height))
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        rect = self._pixmap_rect()
+        if rect.isEmpty() or len(self._target_points) != 4:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        points = [self._point_position(point, rect) for point in self._target_points]
+        painter.setPen(QPen(QColor(255, 210, 80), 1.5))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPolygon(QPolygonF(points))
+        painter.setBrush(QColor(255, 210, 80))
+        for index, point in enumerate(points):
+            painter.drawEllipse(point, 4, 4)
+            painter.drawText(QPointF(min(point.x() + 6, rect.right() - 22),
+                                    max(point.y() - 6, rect.top() + 14)), f"T{index + 1}")
+        painter.end()
 
     def _pixmap_rect(self) -> QRectF:
         pixmap = self.pixmap()
@@ -1117,6 +1190,8 @@ class _PerspectivePreview(QLabel):
             width, height = self._target_size
             x = min(max((event.position().x() - rect.left()) * width / rect.width(), 0), width)
             y = min(max((event.position().y() - rect.top()) * height / rect.height(), 0), height)
+            self._target_points[self._drag_index] = (x, y)
+            self.update()
             self.point_dragged.emit(self._drag_index, float(x), float(y))
             event.accept()
             return
@@ -1132,6 +1207,33 @@ class AnnotationDialog(QDialog):
     save_requested = Signal(dict)
     task_changed = Signal(str)
     classes_changed = Signal(object)
+
+    images_dropped = Signal(list)
+
+    @staticmethod
+    def _drop_images(mime) -> list[str]:
+        if not mime.hasUrls():
+            return []
+        from dataset_config import IMAGE_SUFFIXES
+        return list(dict.fromkeys(
+            str(path) for url in mime.urls() if url.isLocalFile()
+            for path in (Path(url.toLocalFile()),)
+            if path.is_dir() or (path.suffix.lower() in IMAGE_SUFFIXES and path.is_file())
+        ))
+
+    def dragEnterEvent(self, event) -> None:
+        if self._drop_images(event.mimeData()):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event) -> None:
+        files = self._drop_images(event.mimeData())
+        if files:
+            event.acceptProposedAction()
+            self.images_dropped.emit(files)
+        else:
+            event.ignore()
 
     def __init__(
         self,
@@ -1151,7 +1253,8 @@ class AnnotationDialog(QDialog):
         super().__init__(parent)
         self.setWindowFlag(Qt.WindowType.WindowMinimizeButtonHint, True)
         self.setWindowTitle("截图标注")
-        self.resize(1380, 850)
+        available = self.screen().availableGeometry()
+        self.resize(min(1180, available.width() - 40), min(780, available.height() - 60))
         self.image = image_rgb
         self.classes = list(classes)
         height, width = image_rgb.shape[:2]
@@ -1174,6 +1277,7 @@ class AnnotationDialog(QDialog):
         self._saved = False
         self.has_image = True
         self.source_label_path: Path | None = None
+        self.setAcceptDrops(True)
         self.confirm_close = None
         self.can_delete_class = None
         self._gesture = False
@@ -1211,14 +1315,32 @@ class AnnotationDialog(QDialog):
         self.canvas.selection_changed.connect(self._selection_changed)
         self.canvas.pointer_position_changed.connect(self._pointer_position_changed)
         self.canvas.selected_box_geometry_changed.connect(self._selected_box_geometry_changed)
-        self.canvas.source_points_changed.connect(self._sync_source_controls)
+        self.canvas.source_points_changed.connect(self._source_geometry_edited)
         self.canvas.changed.connect(self._refresh_preview)
         self.canvas.changed.connect(self._sync_annotation_list)
+        self.canvas.changed.connect(self._sync_edit_tools)
         self.canvas.selection_changed.connect(self._sync_annotation_list)
         self.canvas.class_count = len(self.classes)
 
-        box_tool = QPushButton("框选（左键起点、右键确认）/ 微调")
-        point_tool = QPushButton("关键点")
+        self.edit_strip = strip = ToolStrip()
+        strip.row.addWidget(QLabel("任务"))
+        strip.row.addWidget(self.task_combo)
+        strip.row.addSpacing(6)
+        strip.row.addWidget(QLabel("类别"))
+        self.class_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.class_combo.setMinimumContentsLength(7)
+        self.class_combo.setMinimumWidth(96)
+        self.class_combo.setMaximumWidth(160)
+        self.class_combo.setToolTip(self.class_combo.currentText())
+        self.class_combo.currentTextChanged.connect(self.class_combo.setToolTip)
+        strip.row.addWidget(self.class_combo, 1)
+        strip.button("add", "新增类别", self._add_class, priority=0)
+        strip.button("minus", "删除类别", self._delete_class, priority=0)
+        strip.separator()
+        box_tool = strip.button("box", "框选 / 调整", priority=4)
+        point_tool = strip.button("points", "连续加点", priority=4)
+        self.perspective_button = strip.button("perspective", "透视校正", self.open_perspective, priority=7)
+        self.perspective_button.setToolTip("打开独立双画布 · 选中 Pose 目标可双向标点")
         magic_tool = QPushButton("魔棒")
         box_tool.setCheckable(True)
         point_tool.setCheckable(True)
@@ -1257,37 +1379,21 @@ class AnnotationDialog(QDialog):
         point_tool.setEnabled(initial_task == "pose")
         magic_tool.setEnabled(initial_task == "segment")
         box_tool.clicked.connect(lambda: self._select_canvas_tool("box"))
-        point_tool.clicked.connect(lambda: self._select_canvas_tool("point"))
+        point_tool.clicked.connect(lambda: self._select_canvas_tool("point_add"))
         magic_tool.clicked.connect(lambda: self._select_canvas_tool("magic"))
         if initial_task == "segment":
             self._select_canvas_tool("magic")
-        add_class_button = QPushButton("新增类别")
-        add_class_button.clicked.connect(self._add_class)
-        delete_class_button = QPushButton("删除类别")
-        delete_class_button.clicked.connect(self._delete_class)
-        prelabel_button = QPushButton("模型预标注 Ctrl+P")
-        prelabel_button.clicked.connect(self._run_prelabel)
-        delete_button = QPushButton("删除选中框")
-        delete_button.clicked.connect(self.canvas.delete_selected)
-        save_button = QPushButton("保存  Ctrl+S")
-        save_button.clicked.connect(self._request_save)
-        cancel_button = QPushButton("取消  Esc")
-        cancel_button.clicked.connect(self.reject)
-
-        toolbar = QHBoxLayout()
-        toolbar.addWidget(QLabel("任务"))
-        toolbar.addWidget(self.task_combo)
-        toolbar.addSpacing(12)
-        toolbar.addWidget(QLabel("类别"))
-        toolbar.addWidget(self.class_combo)
-        toolbar.addWidget(add_class_button)
-        toolbar.addWidget(delete_class_button)
-        toolbar.addStretch()
-        tools = QHBoxLayout()
-        tools.addWidget(box_tool)
-        tools.addWidget(point_tool)
-        tools.addWidget(prelabel_button)
-        tools.addWidget(delete_button)
+        prelabel_button = strip.button("auto", "模型预标注", self._run_prelabel, priority=5)
+        delete_button = strip.button("delete", "删除框", self.canvas.delete_selected, priority=2)
+        strip.row.addStretch()
+        self.undo_button = strip.button("undo", "撤销", self.undo)
+        self.redo_button = strip.button("redo", "重做", self.redo)
+        strip.separator()
+        save_button = strip.button("save", "保存", self._request_save, priority=6)
+        self.save_all_button = strip.button("all", "保存全部", priority=5)
+        self.save_all_button.setToolTip("保存全部修改，完成后返回当前图片")
+        self.save_all_button.hide()
+        cancel_button = strip.button("close", "取消", self.reject, priority=2)
         self.zoom_status = QLabel("100%")
         self.canvas.zoom_changed.connect(
             lambda zoom: self.zoom_status.setText(f"{zoom:.0%}")
@@ -1295,19 +1401,6 @@ class AnnotationDialog(QDialog):
         self.zoom_status.setToolTip(
             "滚轮平移 · Shift+滚轮横移 · Ctrl+滚轮缩放"
         )
-        tools.addWidget(self.zoom_status)
-        tools.addStretch(1)
-        self.undo_button = QPushButton("撤销")
-        self.redo_button = QPushButton("重做")
-        self.undo_button.clicked.connect(self.undo)
-        self.redo_button.clicked.connect(self.redo)
-        edit_actions = QHBoxLayout()
-        edit_actions.addStretch(1)
-        edit_actions.addWidget(self.undo_button)
-        edit_actions.addWidget(self.redo_button)
-        edit_actions.addWidget(save_button)
-        edit_actions.addWidget(cancel_button)
-
         self.preview = _PerspectivePreview()
         self.preview.setMinimumSize(250, 180)
         self.preview.setStyleSheet("background: #26282c; color: #ddd;")
@@ -1329,8 +1422,9 @@ class AnnotationDialog(QDialog):
         delete_from_list.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         delete_from_list.setAutoRepeat(False)
         delete_from_list.activated.connect(self._delete_list_annotation)
-        annotation_group = QGroupBox("已标注框")
+        annotation_group = QWidget()
         annotation_layout = QVBoxLayout(annotation_group)
+        annotation_layout.setContentsMargins(0, 0, 0, 0)
         annotation_layout.addWidget(self.annotation_list)
 
         self.source_controls: list[list[QDoubleSpinBox]] = []
@@ -1338,37 +1432,52 @@ class AnnotationDialog(QDialog):
         perspective_group = self._make_perspective_controls()
         self.pose_widgets = [self.preview, self.preview_status, perspective_group]
         right_panel = QVBoxLayout()
-        right_panel.addWidget(QLabel("标注列表与定位预览"))
-        right_panel.addWidget(QLabel("放大定位（鼠标位置映射到透视图）"))
+        right_panel.setContentsMargins(10, 10, 10, 10)
         right_panel.addWidget(self.preview_magnifier, 0, Qt.AlignmentFlag.AlignHCenter)
-        right_panel.addWidget(annotation_group, 1)
-        right_panel.addWidget(self.preview, 2)
-        right_panel.addWidget(self.preview_status)
-        right_panel.addWidget(perspective_group)
+        self.pose_tabs = QTabWidget()
+        self.pose_tabs.addTab(annotation_group, "目标列表")
+        pose_page = QWidget()
+        pose_layout = QVBoxLayout(pose_page)
+        pose_layout.addWidget(self.preview, 1)
+        pose_layout.addWidget(self.preview_status)
+        pose_layout.addWidget(perspective_group)
+        self.pose_tabs.addTab(pose_page, "旧版四点")
+        right_panel.addWidget(self.pose_tabs, 1)
         right_widget = QWidget()
         right_widget.setLayout(right_panel)
         sidebar = QScrollArea()
         sidebar.setWidgetResizable(True)
         sidebar.setWidget(right_widget)
-        sidebar.setMinimumWidth(300)
+        self.sidebar = sidebar
+        sidebar.setFrameShape(QScrollArea.Shape.NoFrame)
+        right_widget.setObjectName("inspector")
+        right_widget.setStyleSheet("""
+            QWidget#inspector {background: #fff;}
+            QTabWidget::pane {border: 1px solid #dce3ed;}
+            QTabBar::tab {padding: 7px 12px; background: #f5f7fb; color: #475674;}
+            QTabBar::tab:selected {color: #175cc4; background: #e6f0ff;}
+            QListWidget {border: none; background: #fff;}
+        """)
         self.sidebar_content = right_widget
 
         content = QHBoxLayout()
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.addWidget(self.canvas)
-        self.empty_image = QLabel("导入数据集、图片或视频以开始标注")
+        self.empty_image = QLabel("拖入图片或数据集文件夹开始标注")
         self.empty_image.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty_image.hide()
         splitter.addWidget(self.empty_image)
         splitter.addWidget(sidebar)
         splitter.setChildrenCollapsible(False)
         splitter.setStretchFactor(0, 1)
-        splitter.setSizes([850, 330])
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([780, 780, 320])
+        self.empty_image.setStyleSheet("color: #61738b; background: #edf1f7; border-radius: 5px;")
         content.addWidget(splitter)
         layout = QVBoxLayout(self)
-        layout.addLayout(toolbar)
-        layout.addLayout(tools)
-        layout.addLayout(edit_actions)
+        layout.setContentsMargins(6, 4, 6, 4)
+        layout.setSpacing(4)
+        layout.addWidget(strip)
         self.segment_tools = QWidget()
         segment_row = QHBoxLayout(self.segment_tools)
         segment_row.setContentsMargins(0, 0, 0, 0)
@@ -1378,29 +1487,72 @@ class AnnotationDialog(QDialog):
         segment_row.addStretch()
         layout.addWidget(self.segment_tools)
         layout.addLayout(content, 1)
-        status = QHBoxLayout()
+        self.status_row = status = QHBoxLayout()
         self.save_status = QLabel()
         self.save_path = QLabel()
         self.save_path.setWordWrap(True)
         self.save_path.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         status.addWidget(self.save_status)
         status.addWidget(self.save_path, 1)
+        status.addWidget(self.zoom_status)
         layout.addLayout(status)
-        angle_row = QHBoxLayout()
+        self.angle_tools = QWidget()
+        angle_row = QHBoxLayout(self.angle_tools)
+        angle_row.setContentsMargins(0, 0, 0, 0)
         angle_row.addWidget(QLabel("旋转角度"))
         angle_row.addWidget(self.angle_slider, 1)
         angle_row.addWidget(self.angle_edit)
-        right_panel.insertLayout(0, angle_row)
+        right_panel.insertWidget(0, self.angle_tools)
+        self.pose_tools = QWidget()
+        pose_row = QHBoxLayout(self.pose_tools)
+        pose_row.setContentsMargins(0, 0, 0, 0)
+        self.move_points_button = QPushButton("完成加点 / 移动点")
+        self.move_points_button.setCheckable(True)
+        self.move_points_button.clicked.connect(lambda: self._select_canvas_tool("point_move"))
+        self.clear_point_button = QPushButton("删除选中点")
+        self.clear_point_button.clicked.connect(self.canvas.clear_selected_keypoint)
+        self.pose_closed_check = QCheckBox("首尾连线")
+        self.pose_closed_check.setChecked(True)
+        self.pose_closed_check.toggled.connect(self._set_pose_closed)
+        self.pose_dims = QComboBox()
+        self.pose_dims.addItem("XYV · 含可见度", 3)
+        self.pose_dims.addItem("XY · 仅坐标", 2)
+        self.pose_dims.setToolTip("XY 每点两列，必须全部可见。XYV 每点三列，可保留遮挡和缺失。")
+        self.pose_count = QSpinBox()
+        self.pose_count.setRange(0, 9999)
+        self.pose_count.setSpecialValueText("自动")
+        self.pose_count.setToolTip("每个目标应有的训练关键点数。自动时按当前图第一个目标检查。")
+        self.pose_dims.currentIndexChanged.connect(self._pose_format_changed)
+        self.pose_count.valueChanged.connect(self._pose_format_changed)
+        self.pop_point = QPushButton("移除末点")
+        self.pop_point.setToolTip("减少一个训练点位。删除选中点则只会设为不可见，保留编号。")
+        self.pop_point.clicked.connect(self._pop_point)
+        self.pose_hint = QLabel("先画框并选中目标，再连续点击添加关键点")
+        self.pose_hint.setWordWrap(True)
+        for widget in (QLabel("训练标签"), self.pose_dims, QLabel("点数"), self.pose_count,
+                       self.move_points_button, self.clear_point_button, self.pop_point,
+                       self.pose_closed_check, self.pose_hint):
+            pose_row.addWidget(widget)
+        pose_row.addStretch()
+        layout.insertWidget(1, self.pose_tools)
+        for panel in (self.pose_tools, self.segment_tools):
+            panel.layout().setContentsMargins(8, 3, 8, 3)
+            panel.setObjectName("taskTools")
+            panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+            panel.setStyleSheet("""
+                QWidget#taskTools {background: #fff;}
+                QPushButton {padding: 3px 9px; background: #f5f8fc; border-color: #dce3ed;}
+                QPushButton:hover {background: #ecf3ff;}
+                QPushButton:checked {background: #e6f0ff; border-color: #cbdef9; color: #175cc4;}
+                QPushButton:disabled {color: #9aaabe;}
+            """)
         self._sync_edit_tools()
 
-        self._image_actions = [box_tool, point_tool, magic_tool, prelabel_button, delete_button, save_button]
+        self._image_actions = [box_tool, point_tool, magic_tool, prelabel_button, delete_button, save_button,
+                               self.perspective_button]
         self.action_shortcut_buttons = {
             "save": save_button, "cancel": cancel_button, "prelabel": prelabel_button,
             "delete": delete_button, "undo": self.undo_button, "redo": self.redo_button,
-        }
-        self.action_button_titles = {
-            "save": "保存", "cancel": "取消", "prelabel": "模型预标注",
-            "delete": "删除框", "undo": "撤销", "redo": "重做",
         }
         self.configure_shortcuts(shortcuts)
         self.canvas.changed.connect(self.record_edit)
@@ -1420,19 +1572,44 @@ class AnnotationDialog(QDialog):
         self._gesture = False
         self.record_edit()
 
+    def set_pose_layout(self, dims, count):
+        for widget in (self.pose_dims, self.pose_count):
+            widget.blockSignals(True)
+        self.pose_dims.setCurrentIndex(self.pose_dims.findData(dims))
+        self.pose_count.setValue(count)
+        for widget in (self.pose_dims, self.pose_count):
+            widget.blockSignals(False)
+
+    def _pose_format_changed(self):
+        self._sync_edit_tools()
+        self.record_edit()
+
+    def _pop_point(self):
+        index = self.canvas.selected_box
+        if self.task == "pose" and 0 <= index < len(self.annotations):
+            item = self.annotations[index]
+            if item.keypoints:
+                item.keypoints.pop()
+                del item.keypoint_visibility[len(item.keypoints):]
+                self.canvas.selected_keypoint = None
+                self.canvas.changed.emit()
+                self.canvas.update()
+
     def record_edit(self) -> None:
         if self._gesture or not self.has_image:
             return
         history = self.edit_history
-        if self.task != history.current.task or self.annotations != history.current.annotations:
+        dims, count = self.pose_dims.currentData(), self.pose_count.value()
+        if (self.task != history.current.task or self.annotations != history.current.annotations
+                or (self.task == "pose" and (dims, count) != (history.current.pose_dims, history.current.pose_count))):
             history.undo.append(history.current)
             del history.undo[:-50]
-            history.current = AnnotationState(self.task, deepcopy(self.annotations))
+            history.current = AnnotationState(self.task, deepcopy(self.annotations), dims, count)
             history.redo.clear()
         self._update_save_status()
 
     def reset_history(self, has_saved_label: bool = False) -> None:
-        state = AnnotationState(self.task, deepcopy(self.annotations))
+        state = AnnotationState(self.task, deepcopy(self.annotations), self.pose_dims.currentData(), self.pose_count.value())
         self.edit_history = EditHistory(state, state, has_saved_label)
         self._gesture = False
         self._update_save_status()
@@ -1449,6 +1626,7 @@ class AnnotationDialog(QDialog):
         self.task_combo.setCurrentIndex(self.task_combo.findData(state.task))
         self.task_combo.blockSignals(False)
         self.task = state.task
+        self.set_pose_layout(state.pose_dims, state.pose_count)
         self.canvas.set_task(state.task)
         self.annotations.extend(deepcopy(state.annotations))
         self.canvas._draft_box = None
@@ -1521,7 +1699,7 @@ class AnnotationDialog(QDialog):
         self.delete_from_list.setKey(QKeySequence(configured_shortcuts["delete"]))
         self.annotation_list.setToolTip(f"选中标注框后按 {configured_shortcuts['delete']} 删除")
         for name, button in self.action_shortcut_buttons.items():
-            button.setText(f"{self.action_button_titles[name]} ({configured_shortcuts[name]})")
+            button.setToolTip(f"{button.text()} ({configured_shortcuts[name]})")
         for name, button, title in (
             ("magic_wand", self.magic_tool_button, "魔棒"),
             ("brush", self.brush_tool_button, "画笔"),
@@ -1547,6 +1725,7 @@ class AnnotationDialog(QDialog):
             self._shortcuts.append(shortcut)
     def set_workspace_image(self, image_rgb: np.ndarray | None) -> None:
         self.source_label_path = None
+        self.source_obb = False
         self.has_image = image_rgb is not None
         if self.has_image:
             self.image = image_rgb
@@ -1562,6 +1741,8 @@ class AnnotationDialog(QDialog):
         self.canvas.setVisible(self.has_image)
         self.empty_image.setVisible(not self.has_image)
         self.zoom_status.setText("100%")
+        self.zoom_status.setVisible(self.has_image)
+        self.save_all_button.setEnabled(self.has_image)
         for button in self._image_actions:
             button.setEnabled(self.has_image)
         self.point_tool_button.setEnabled(self.has_image and self.task == "pose")
@@ -1574,6 +1755,7 @@ class AnnotationDialog(QDialog):
     def _make_perspective_controls(self) -> QGroupBox:
         group = QGroupBox("四点（左上、右上、右下、左下）")
         grid = QGridLayout(group)
+        grid.setHorizontalSpacing(4)
         grid.addWidget(QLabel("点"), 0, 0)
         grid.addWidget(QLabel("源 X"), 0, 1)
         grid.addWidget(QLabel("源 Y"), 0, 2)
@@ -1591,6 +1773,7 @@ class AnnotationDialog(QDialog):
             ):
                 spin = QDoubleSpinBox()
                 spin.setDecimals(1)
+                spin.setFixedWidth(80)
                 spin.setRange(-100000, 100000)
                 spin.setSingleStep(1)
                 spin.setValue(float(points[index, point_index]))
@@ -1628,18 +1811,106 @@ class AnnotationDialog(QDialog):
     def _select_canvas_tool(self, tool: str) -> None:
         buttons = {
             "box": self.box_tool_button,
-            "point": self.point_tool_button,
+            "point_add": self.point_tool_button,
+            "point_move": getattr(self, "move_points_button", self.point_tool_button),
             "magic": self.magic_tool_button,
             "brush": self.brush_tool_button,
             "eraser": self.eraser_tool_button,
         }
         for name, button in buttons.items():
-            button.setChecked(name == tool)
+            button.setChecked(name == tool or (name == "point_add" and tool == "point"))
         self.canvas.set_tool(tool)
 
+    def open_perspective(self):
+        if not self.has_image:
+            return
+        self.finish_edit()
+        index = self.canvas.selected_box
+        if self.task == "pose" and index < 0 and len(self.annotations)==1:
+            index = 0
+        pose = self.annotations[index] if self.task=="pose" and 0<=index<len(self.annotations) else None
+        def target_plan(item):
+            if self.task != "pose":
+                box = item.box
+                if item.angle:
+                    corners = rotated_box_points(box, item.angle)
+                    box = [*corners.min(axis=0), *corners.max(axis=0)]
+                return default_plan(self.image.shape, box)
+            x,y,r,b = item.box
+            src = item.perspective_source or (np.array([x,y])+self.source_defaults*[r-x,b-y]).tolist()
+            dst = self.target_defaults
+            if item.perspective_target:
+                raw = np.asarray(item.perspective_target)
+                dst = raw/np.maximum(raw.max(axis=0),[50,100])
+            return default_plan(self.image.shape,item.box,src,dst)
+
+        name = f"Pose 目标 {index+1}" if pose else "整图"
+        try:
+            whole = self.edit_history.perspective_plan
+            plan = (pose.calibration or target_plan(pose)) if pose else whole
+            dialog = PerspectiveDialog(self.image,plan or default_plan(self.image.shape),pose,
+                                       self,target_name=name,color=self.canvas.crosshair_color,
+                                       annotations=self.annotations, pose_index=index,
+                                       whole_plan=whole, plan_factory=target_plan,
+                                       task=("obb" if self.task=="detect" and (getattr(self,"source_obb",False)
+                                             or any(a.angle for a in self.annotations)) else self.task),
+                                       classes=self.classes, pose_dims=self.pose_dims.currentData(),
+                                       pose_count=self.pose_count.value())
+        except ValueError as exc:
+            QMessageBox.warning(self,"透视校正",str(exc))
+            return
+        try:
+            if dialog.exec()==QDialog.DialogCode.Accepted:
+                self._apply_perspective(dialog,index)
+        finally:
+            dialog.deleteLater()
+
+    def _apply_perspective(self,dialog,index):
+        edits = list(dialog.changes())
+        if -1 in dialog.sessions:
+            self.edit_history.perspective_plan = deepcopy(dialog.sessions[-1][0])
+        if not edits:
+            return
+        self.begin_edit()
+        for target, annotation in edits:
+            self.annotations[target] = annotation
+        index = dialog.pose_index if dialog.pose_index >= 0 else edits[-1][0]
+        self.canvas.selected_box = index
+        self.canvas.selected_keypoint = None
+        self.canvas.selection_changed.emit(index)
+        self.canvas.changed.emit()
+        self.canvas.update()
+        self.finish_edit()
+
     def _sync_edit_tools(self) -> None:
+        i = self.canvas.selected_box
+        legacy = (self.task=="pose" and 0<=i<len(self.annotations)
+                  and not self.annotations[i].calibration and bool(self.annotations[i].perspective_source))
+        self.canvas.show_source_guides = legacy
+        self.sidebar.setMinimumWidth(450 if legacy else 290)
+        self.angle_tools.setVisible(self.task == "detect")
+        show_points = self.task == "pose"
+        if show_points != (not self.point_tool_button.isHidden()):
+            self.point_tool_button.setVisible(show_points)
+            self.edit_strip.fit()
+        self.pose_tabs.setTabVisible(1, legacy)
         for widget in self.pose_widgets:
-            widget.setVisible(self.task == "pose")
+            widget.setVisible(legacy)
+        if hasattr(self, "pose_tools"):
+            self.pose_tools.setVisible(self.task == "pose")
+            selected_pose = self.has_image and self.task == "pose" and 0 <= self.canvas.selected_box < len(self.annotations)
+            self.pose_tools.setEnabled(self.has_image)
+            for widget in (self.move_points_button, self.clear_point_button, self.pose_closed_check):
+                widget.setEnabled(selected_pose)
+            self.pose_closed_check.blockSignals(True)
+            self.pose_closed_check.setChecked(self.annotations[self.canvas.selected_box].pose_closed if selected_pose else True)
+            self.pose_closed_check.blockSignals(False)
+            count = len(self.annotations[self.canvas.selected_box].keypoints) if selected_pose else 0
+            self.pop_point.setEnabled(bool(count))
+            expected = self.pose_count.value() or count
+            cols = 5 + expected * self.pose_dims.currentData()
+            self.pose_hint.setText((f"{count}/{expected} 点 · {cols} 列" if count else "尚未标点")
+                                   if selected_pose else "请选中目标")
         self.segment_tools.setVisible(self.task == "segment")
         self.segment_tools.setEnabled(self.has_image)
         index = self.canvas.selected_box
@@ -1681,6 +1952,7 @@ class AnnotationDialog(QDialog):
         self.class_combo.addItem(name)
         self.class_combo.setCurrentIndex(len(self.classes) - 1)
         self.class_combo.blockSignals(False)
+        self.class_combo.setToolTip(self.class_combo.currentText())
         self.canvas.class_count = len(self.classes)
         self.canvas.set_class(len(self.classes) - 1)
         self.classes_changed.emit(self.classes.copy())
@@ -1721,6 +1993,7 @@ class AnnotationDialog(QDialog):
         next_class = min(class_index, len(self.classes) - 1)
         self.class_combo.setCurrentIndex(next_class)
         self.class_combo.blockSignals(False)
+        self.class_combo.setToolTip(self.class_combo.currentText())
         self.canvas.class_count = len(self.classes)
         self.canvas.set_class(next_class)
         if 0 <= self.canvas.selected_box < len(self.annotations):
@@ -1766,6 +2039,8 @@ class AnnotationDialog(QDialog):
                 f"{index + 1}. {class_name}  "
                 f"[{left:.0f}, {top:.0f}, {right:.0f}, {bottom:.0f}]"
             )
+            if annotation.calibration:
+                item.setText(item.text()+"  · 已校正")
             item.setData(Qt.ItemDataRole.UserRole, index)
             self.annotation_list.addItem(item)
         if 0 <= selected < self.annotation_list.count():
@@ -1875,18 +2150,45 @@ class AnnotationDialog(QDialog):
             self.class_combo.blockSignals(True)
             self.class_combo.setCurrentIndex(class_id)
             self.class_combo.blockSignals(False)
+            self.class_combo.setToolTip(self.class_combo.currentText())
             self.canvas.set_class(class_id)
 
     def _selection_changed(self, index: int) -> None:
         self._sync_edit_tools()
         if 0 <= index < len(self.annotations):
-            left, top, right, bottom = self.annotations[index].box
-            self.source_points[:] = np.float32([left, top]) + self.source_defaults * np.float32(
-                [right - left, bottom - top]
+            annotation = self.annotations[index]
+            left, top, right, bottom = annotation.box
+            defaults = np.float32([left, top]) + self.source_defaults * np.float32([right-left, bottom-top])
+            self.source_points[:] = annotation.perspective_source or defaults
+            self.target_points[:] = annotation.perspective_target or (
+                self.target_defaults * np.float32([self.output_width.value(), self.output_height.value()])
             )
+            for row, point in zip(self.target_controls, self.target_points):
+                for control, value in zip(row, point):
+                    control.blockSignals(True)
+                    control.setValue(float(value))
+                    control.blockSignals(False)
             self._sync_source_controls()
         else:
             self._refresh_preview()
+
+    def _remember_perspective(self) -> None:
+        index = self.canvas.selected_box
+        if self.task == "pose" and 0 <= index < len(self.annotations) and not self.annotations[index].calibration:
+            self.annotations[index].perspective_source = self.source_points.tolist()
+            self.annotations[index].perspective_target = self.target_points.tolist()
+
+    def _source_geometry_edited(self) -> None:
+        self._remember_perspective()
+        self._sync_source_controls()
+        self.canvas.changed.emit()
+
+    def _set_pose_closed(self, closed: bool) -> None:
+        index = self.canvas.selected_box
+        if self.task == "pose" and 0 <= index < len(self.annotations):
+            self.annotations[index].pose_closed = closed
+            self.canvas.changed.emit()
+            self.canvas.update()
 
     def _selected_box_geometry_changed(
         self, index: int, old_box: list[float], new_box: list[float]
@@ -1903,6 +2205,8 @@ class AnnotationDialog(QDialog):
         self.source_points[:] = np.float32(new_box[:2]) + normalized * np.float32(
             [new_width, new_height]
         )
+        if self.canvas.show_source_guides:
+            self._remember_perspective()
         self._sync_source_controls()
 
     def _sync_source_controls(self) -> None:
@@ -1924,6 +2228,8 @@ class AnnotationDialog(QDialog):
                 self.target_controls[index][0].value(),
                 self.target_controls[index][1].value(),
             ]
+        self._remember_perspective()
+        self.canvas.changed.emit()
         self.canvas.update()
         self._refresh_preview()
 
@@ -1952,7 +2258,7 @@ class AnnotationDialog(QDialog):
             self.preview_magnifier.clear()
             self.preview_magnifier.hide()
             return
-        if self.task != "pose":
+        if self.task != "pose" or self._has_calibration():
             height, width = self.image.shape[:2]
             self._magnifier_image = QImage(
                 self.image.data,
@@ -1979,9 +2285,15 @@ class AnnotationDialog(QDialog):
             )
             self._preview_pixmap = QPixmap()
             return
+        self.preview.set_target_geometry(
+            self.target_points, self.output_width.value(), self.output_height.value()
+        )
         try:
             matrix = build_homography(self.source_points, self.target_points)
         except ValueError as error:
+            if self.preview._drag_index >= 0 and not self._preview_pixmap.isNull():
+                self.preview_status.setText(f"正在调整四点：{error}")
+                return
             self._preview_image = QImage()
             self._magnifier_image = QImage()
             self.preview_magnifier.clear()
@@ -2032,7 +2344,7 @@ class AnnotationDialog(QDialog):
             is_inside = 0 <= mapped[0] < width and 0 <= mapped[1] < height
             out_of_bounds += not is_inside
             mapped_points.append((float(mapped[0]), float(mapped[1])))
-        for first, second in _closed_edges(mapped_points):
+        for first, second in _closed_edges(mapped_points, annotation.pose_closed):
             cv2.line(
                 warped,
                 (int(round(first[0])), int(round(first[1]))),
@@ -2047,20 +2359,6 @@ class AnnotationDialog(QDialog):
             y = int(np.clip(round(float(point[1])), 0, height - 1))
             point_color = (80, 190, 255) if is_inside else (160, 160, 160)
             cv2.circle(warped, (x, y), 2, point_color, -1, cv2.LINE_AA)
-        for index, point in enumerate(self.target_points):
-            x = int(np.clip(round(float(point[0])), 0, width - 1))
-            y = int(np.clip(round(float(point[1])), 0, height - 1))
-            cv2.circle(warped, (x, y), 4, (255, 210, 80), -1, cv2.LINE_AA)
-            cv2.putText(
-                warped,
-                f"T{index + 1}",
-                (min(x + 5, width - 18), max(y - 5, 10)),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.35,
-                (255, 210, 80),
-                1,
-                cv2.LINE_AA,
-            )
 
         qimage = QImage(
             warped.data, width, height, width * 3, QImage.Format.Format_RGB888
@@ -2094,12 +2392,16 @@ class AnnotationDialog(QDialog):
         self._cursor_image_position = position
         self._update_preview_magnifier()
 
+    def _has_calibration(self):
+        i = self.canvas.selected_box
+        return 0<=i<len(self.annotations) and self.annotations[i].calibration is not None
+
     def _update_preview_magnifier(self) -> None:
         if (
             self._magnifier_image.isNull() or self._cursor_image_position is None
         ):
             return
-        if self.task == "pose":
+        if self.task == "pose" and not self._has_calibration():
             if not 0 <= self.canvas.selected_box < len(self.annotations):
                 return
             try:
@@ -2109,7 +2411,9 @@ class AnnotationDialog(QDialog):
             mapped = map_points(np.float32([self._cursor_image_position]), matrix)[0]
             reference_size = (self.preview.width(), self.preview.height())
         else:
-            mapped = np.asarray(self._cursor_image_position, dtype=np.float32)
+            # Box edges can equal width/height. The magnifier samples actual pixels.
+            mapped = (min(self._cursor_image_position[0], self._magnifier_image.width() - 1),
+                      min(self._cursor_image_position[1], self._magnifier_image.height() - 1))
             reference_size = (self.canvas.width(), self.canvas.height())
         width, height = self._magnifier_image.width(), self._magnifier_image.height()
         if not (0 <= mapped[0] < width and 0 <= mapped[1] < height):
@@ -2155,12 +2459,17 @@ class AnnotationDialog(QDialog):
             if self.task == "segment" and len(annotation.polygon) < 3:
                 QMessageBox.warning(self, "分割标注无效", "每个分割实例至少需要 3 个多边形点。")
                 return
+        source,target = self.source_points.copy(),self.target_points.copy()
+        matrix = np.eye(3)
         try:
-            matrix = (
-                build_homography(self.source_points, self.target_points)
-                if self.task == "pose" and self.source_label_path is None else np.eye(3)
-            )
-        except ValueError as error:
+            if self.task == "pose" and self.source_label_path is None:
+                if self._has_calibration():
+                    plan = self.annotations[self.canvas.selected_box].calibration
+                    mapping = PlaneMap(plan,self.image.shape)
+                    source,target,matrix = mapping.src,mapping.dst,mapping.matrix
+                elif self.canvas.show_source_guides:
+                    matrix = build_homography(source,target)
+        except (ValueError,cv2.error,np.linalg.LinAlgError) as error:
             QMessageBox.warning(self, "透视参数无效", str(error))
             return
         serialized = [
@@ -2174,22 +2483,33 @@ class AnnotationDialog(QDialog):
                 ],
                 "polygon": [list(point) for point in annotation.polygon],
                 "keypoint_visibility": annotation.keypoint_visibility.copy(),
+                "perspective_source": deepcopy(annotation.perspective_source),
+                "perspective_target": deepcopy(annotation.perspective_target),
+                "pose_closed": annotation.pose_closed,
+                "calibration": deepcopy(annotation.calibration),
             }
             for annotation in self.annotations
         ]
+        if self.task == "pose":
+            try:
+                validate_pose(serialized, self.pose_dims.currentData(), self.pose_count.value())
+            except ValueError as error:
+                QMessageBox.warning(self, "训练标签未保存", str(error))
+                return
         self.save_requested.emit(
             {
                 "task": self.task,
                 "annotations": serialized,
-                "source_points": self.source_points.copy(),
-                "target_points": self.target_points.copy(),
+                "pose_dims": self.pose_dims.currentData(),
+                "source_points": source,
+                "target_points": target,
                 "homography": matrix,
                 "perspective_target": (
                     {
                         "annotation_index": self.canvas.selected_box,
                         "box": self.annotations[self.canvas.selected_box].box.copy(),
                     }
-                    if self.task == "pose"
+                    if self.task == "pose" and 0 <= self.canvas.selected_box < len(self.annotations)
                     else None
                 ),
             }

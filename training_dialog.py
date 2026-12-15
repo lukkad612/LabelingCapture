@@ -34,6 +34,7 @@ class TrainingDialog(QDialog):
 
     start_requested = Signal(dict)
     stop_requested = Signal()
+    generate_requested = Signal()
 
     def __init__(
         self,
@@ -54,6 +55,9 @@ class TrainingDialog(QDialog):
         data_row = QHBoxLayout()
         data_row.addWidget(self.data_edit)
         data_row.addWidget(data_browse)
+        generate = QPushButton("生成配置…")
+        generate.clicked.connect(lambda: self.generate_requested.emit())
+        data_row.addWidget(generate)
 
         self.task_combo = QComboBox()
         for task in ("detect", "pose", "segment", "obb"):

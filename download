@@ -1,0 +1,42 @@
+# Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local configuration, credentials and editor state
+config.json
+.env
+.env.*
+!.env.example
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Builds and release binaries
+build/
+dist/
+outputs/
+*.exe
+*.zip
+*.log
+
+# User datasets and generated training artifacts
+dataset/
+datasets/
+runs/
+models/pretrained/
+models/**/runs/
+models/**/train_*.pt
+*.onnx
+*.engine
+*.cache
+*.tmp
+*.lock
+camera_*.mp4

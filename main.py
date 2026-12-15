@@ -58,6 +58,7 @@ import numpy as np
 from pynput import keyboard
 
 from annotation import Annotation, AnnotationDialog, EditHistory
+from tool_strip import ToolStrip, icon
 from capture_dialog import CameraDialog
 from geometry import validate_quad
 from guide_dialog import GUIDE_VERSION, GuideDialog
@@ -65,8 +66,12 @@ from modeling import export_onnx, TrainingStopped, prune_saved_models, train_mod
 from settings_dialog import SettingsDialog
 from storage import encode_yolo_labels, save_sample, save_source_label
 from training_dialog import TrainingDialog
+from dataset_config import dataset_root, import_paths, label_folders
+from dataset_dialog import DatasetConfigDialog
+from label_schema import pose_options, resolve_pose, sidecar_shape, yaml_shape
 from shortcuts import DEFAULT_SHORTCUTS
 from naming import numbered_output
+from storage import parse_pose_details, read_pose_bytes, save_pose_details
 
 
 DEFAULT_SETTINGS = {
@@ -473,10 +478,13 @@ class AppController(QObject):
         self.image_files: list[str] = []
         self.image_index = -1
         self.label_files: dict[str, Path] = {}
-        self.source_labels: dict[str, tuple[str, bytes | None]] = {}
+        # Keep both source snapshots through navigation and batch saves.
+        self.source_labels: dict[str, tuple[str, bytes | None, bytes | None]] = {}
         self.image_annotations: dict[str, EditHistory] = {}
         self.training_worker: TrainingWorker | None = None
         self.training_dialog: TrainingDialog | None = None
+        self.generated_config = None
+        self.last_sample_root = None
         self.desktop_rgb: np.ndarray | None = None
         self.desktop_origin = (0, 0)
         self.desktop_logical_origin = (0, 0)
@@ -547,32 +555,54 @@ class AppController(QObject):
         guide, self.guide = self.guide, None
         guide.deleteLater()
 
+    def _import_dropped_images(self, files: list[str]) -> None:
+        try:
+            files, labels = import_paths(files)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self.editor, "导入数据集", str(exc))
+            return
+        self._set_image_files(files, labels)
+
+    def generate_config(self, *_args, training=False) -> None:
+        trainer = self.training_dialog if training else None
+        parent = trainer or self.editor
+        task = trainer.task_combo.currentData() if trainer else (
+            self.editor.task if self.editor else self.settings.get("last_task", "detect"))
+        root = self.last_sample_root or self.dataset_dir
+        if self.editor and self.image_index >= 0:
+            path = self.editor.edit_history.sample_label_path
+            root = path.parent.parent if path else dataset_root(Path(self.image_files[self.image_index]).parent)
+            if not trainer and task == "detect" and (root.name == "datasets_obb" or
+                    self.source_labels.get(self.image_files[self.image_index], ("",))[0] == "obb"):
+                task = "obb"
+        if trainer and trainer.data_edit.text().strip():
+            root = Path(trainer.data_edit.text()).parent
+        dialog = DatasetConfigDialog(root, task, self.settings["classes"], parent)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            message = f"已生成 {'、'.join(dialog.plan.files)}\n{dialog.plan.root}"
+            if dialog.result_path:
+                self.generated_config = (str(dialog.result_path), dialog.plan.task)
+                if self.training_dialog:
+                    self._apply_generated_config(self.training_dialog)
+                message += "\n已填入训练窗口，可直接选择模型。"
+            QMessageBox.information(parent, "生成完成", message)
+        dialog.deleteLater()
+
+    def _apply_generated_config(self, dialog):
+        path, task = self.generated_config
+        dialog.set_dataset_path(path)
+        dialog.task_combo.setCurrentIndex(dialog.task_combo.findData(task))
+
     def import_images(self, *_args) -> None:
-        files, _ = QFileDialog.getOpenFileNames(None, "导入图片", "", "文件 (*.png *.jpg *.jpeg *.bmp)")
+        files, _ = QFileDialog.getOpenFileNames(None, "导入图片", "", "图片 (*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff)")
         if files:
-            self._set_image_files(files)
+            self._import_dropped_images(files)
 
     def import_dataset(self, *_args) -> None:
         folder = QFileDialog.getExistingDirectory(self.editor, "选择数据集目录")
         if not folder:
             return
-        root = Path(folder)
-        images = root / "images" if (root / "images").is_dir() else root
-        image_folder = next((path for path in (images, *images.parents) if path.name.lower() == "images"), None)
-        labels = (image_folder.with_name("labels") / images.relative_to(image_folder)
-                  if image_folder is not None else root / "labels")
-        files = sorted(
-            str(path) for path in images.rglob("*")
-            if path.is_file() and path.suffix.lower() in {".png", ".jpg", ".jpeg", ".bmp"}
-        )
-        if not files:
-            QMessageBox.warning(self.editor, "导入数据集", "目录中没有图片。")
-            return
-        paths = {file: (labels / Path(file).relative_to(images)).with_suffix(".txt") for file in files}
-        if len({str(path).casefold() for path in paths.values()}) != len(paths):
-            QMessageBox.warning(self.editor, "导入数据集", "同一目录下有同名图片，无法确定各自的标签文件。")
-            return
-        self._set_image_files(files, paths)
+        self._import_dropped_images([folder])
 
     def import_labels(self, *_args) -> None:
         if not self.editor.has_image:
@@ -592,8 +622,9 @@ class AppController(QObject):
         if not folder:
             return
         root = Path(folder)
-        if (root / "labels").is_dir():
-            root /= "labels"
+        dirs = label_folders(root)
+        if len(dirs) == 1:
+            root = dirs[0]
         by_stem: dict[str, list[Path]] = {}
         for path in sorted(root.rglob("*")):
             if path.is_file() and path.suffix.lower() == ".txt":
@@ -602,7 +633,9 @@ class AppController(QObject):
         for file in self.image_files:
             image = Path(file)
             candidates = by_stem.get(image.stem.casefold(), [])
-            if len(candidates) == 1:
+            if self.label_files.get(file) in candidates:
+                matches[file] = self.label_files[file]
+            elif len(candidates) == 1:
                 matches[file] = candidates[0]
             else:
                 exact = [
@@ -661,7 +694,29 @@ class AppController(QObject):
                 if not missing_ok:
                     raise
                 original = None
-            for line in (original or b"").decode("utf-8-sig").splitlines():
+            lines = (original or b"").decode("utf-8-sig").splitlines()
+            shape = yaml_shape(dataset_root(Path(source_file).parent) if source_file else path.parent)
+            declared = sidecar_shape(path, original or b"") or shape
+            if label_task == "pose":
+                options = None
+                for line in lines:
+                    fields = line.split()
+                    if len(fields) <= 5:
+                        continue  # Existing detection boxes may be completed in pose mode.
+                    choices = pose_options(list(map(float, fields[1:])))
+                    options = choices if options is None else options & choices
+                dims = shape[1] if shape else editor.pose_dims.currentData()
+                if options is not None:
+                    if len(options) > 1 and declared not in options:
+                        layouts = sorted(options)
+                        titles = [f"{k} 点 · {'XY' if d == 2 else 'XYV'}" for k,d in layouts]
+                        title, ok = QInputDialog.getItem(editor, "确认训练关键点格式",
+                            f"{path.name} 可按两种格式读取，请选择原始格式。", titles, 0, False)
+                        if not ok:
+                            return False
+                        declared = layouts[titles.index(title)]
+                    _, dims = resolve_pose(options, declared)
+            for line in lines:
                 if not line.strip():
                     continue
                 category, *fields = line.split()
@@ -672,6 +727,8 @@ class AppController(QObject):
                 if not np.isfinite(values).all() or not ((0 <= values) & (values <= 2)).all():
                     raise ValueError(f"无效的坐标：{line}")
                 row_format = label_task
+                if label_task != "pose" and declared and declared in pose_options(values.tolist()):
+                    raise ValueError("标签与已有的 Pose 点数和格式匹配。请切换到 pose 后重新导入，避免误作分割或旋转框。")
                 if editor.task == "detect":
                     row_format = "obb" if len(values) == 8 else "detect"
                     if detected_format is not None and detected_format != row_format:
@@ -704,9 +761,9 @@ class AppController(QObject):
                     min(1, x + w / 2) * width, min(1, y + h / 2) * height,
                 ], category)
                 if row_format == "pose":
-                    if len(values) <= 4 or (len(values) - 4) % 3:
-                        raise ValueError("姿态标签应包含 x、y、可见度三列。")
-                    for px, py, visibility in values[4:].reshape(-1, 3):
+                    for point in values[4:].reshape(-1, dims):
+                        px, py = point[:2]
+                        visibility = point[2] if dims == 3 else 2
                         if px > 1 or py > 1 or visibility not in (0, 1, 2):
                             raise ValueError(f"无效的关键点：{line}")
                         box.keypoints.append((px * width, py * height) if visibility else None)
@@ -717,8 +774,21 @@ class AppController(QObject):
         except (OSError, ValueError, cv2.error) as error:
             QMessageBox.warning(editor, "导入标注框失败", str(error))
             return False
+        pose_bytes = None
+        if label_task == "pose":
+            editor.set_pose_layout(dims, shape[0] if shape else editor.pose_count.value())
+            try:
+                pose_bytes = read_pose_bytes(path)
+                details = parse_pose_details(pose_bytes, original or b"", len(boxes))
+                for box, item in zip(boxes, details):
+                    box.perspective_source = item.get("perspective_source", [])
+                    box.perspective_target = item.get("perspective_target", [])
+                    box.calibration = item.get("calibration")
+                    box.pose_closed = item.get("pose_closed", True)
+            except (OSError, ValueError, TypeError, OverflowError) as error:
+                QMessageBox.warning(editor, "Pose 辅助信息", f"标签已读取，辅助信息无法恢复：{error}")
         if source_file is not None:
-            self.source_labels[source_file] = (detected_format or label_task, original)
+            self.source_labels[source_file] = (detected_format or label_task, original, pose_bytes)
             editor.annotations.clear()
             editor.canvas.selected_box = -1
             editor.canvas.selected_keypoint = None
@@ -726,6 +796,7 @@ class AppController(QObject):
             editor.canvas.selection_changed.emit(-1)
         editor.annotations.extend(boxes)
         if source_file is not None:
+            editor.source_obb = detected_format == "obb"
             editor.reset_history(has_saved_label=original is not None)
         editor.canvas.changed.emit()
         editor.canvas.update()
@@ -820,6 +891,9 @@ class AppController(QObject):
             self._set_image_files(files)
 
     def _set_image_files(self, files: list[str], labels: dict[str, Path] | None = None) -> None:
+        if labels and len({label.resolve() for label in labels.values()}) != len(labels):
+            QMessageBox.warning(self.editor, "导入图片", "多张图片会写入同一个标签文件，请先区分同名图片。")
+            return
         first = self._find_readable_image(files, range(len(files)))
         if first is None or not self._confirm_pending_edits():
             return
@@ -875,6 +949,7 @@ class AppController(QObject):
         file = self.image_files[index]
         editor.set_workspace_image(image)
         editor.source_label_path = self.label_files.get(file)
+        editor.source_obb = self.source_labels.get(file, ("",))[0] == "obb"
         cached = self.image_annotations.get(file)
         if cached is not None:
             editor.restore_history(cached)
@@ -884,7 +959,7 @@ class AppController(QObject):
         editor.setWindowTitle(f"LabelingCapture · {Path(file).name} · {index + 1}/{len(self.image_files)}")
         self._refresh_neighbors()
 
-    def _confirm_pending_edits(self, files=None) -> bool:
+    def _confirm_pending_edits(self, files=None, *, save_all=False) -> bool:
         editor = self.editor
         if editor is None or not getattr(editor, "persistent_workspace", False) or self.image_index < 0:
             return True
@@ -901,17 +976,18 @@ class AppController(QObject):
         ]
         if not pending:
             return True
-        button = QMessageBox.question(
-            editor,
-            "未保存的标注",
-            f"还有 {len(pending)} 张图片有未保存的修改。是否保存？",
-            QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
-            QMessageBox.StandardButton.Save,
-        )
-        if button == QMessageBox.StandardButton.Discard:
-            return True
-        if button != QMessageBox.StandardButton.Save:
-            return False
+        if not save_all:
+            button = QMessageBox.question(
+                editor,
+                "未保存的标注",
+                f"还有 {len(pending)} 张图片有未保存的修改。是否保存？",
+                QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Save,
+            )
+            if button == QMessageBox.StandardButton.Discard:
+                return True
+            if button != QMessageBox.StandardButton.Save:
+                return False
 
         original_image = editor.image
         success = True
@@ -930,8 +1006,14 @@ class AppController(QObject):
             self._display_image(original_index, original_image)
         return success
 
+    def save_all_edits(self, *_args) -> None:
+        if self._confirm_pending_edits(save_all=True):
+            self.tray.showMessage("LabelingCapture", "当前没有未保存的修改", QSystemTrayIcon.MessageIcon.Information, 1800)
+
     def _refresh_neighbors(self) -> None:
         editor = self.editor
+        editor.navigation.setVisible(self.image_index >= 0 and len(self.image_files) > 1)
+        editor.page_counter.setText(f"{self.image_index + 1} / {len(self.image_files)}")
         for step, button, preview in editor.neighbors:
             index = self.image_index + step
             available = self.image_index >= 0 and 0 <= index < len(self.image_files)
@@ -1088,51 +1170,64 @@ class AppController(QObject):
         editor.setSizeGripEnabled(True)
         editor.setWindowTitle("LabelingCapture")
         editor.set_workspace_image(None)
-        toolbar = QHBoxLayout()
-        actions = QHBoxLayout()
-        for title, callback in (
-            ("导入数据集", self.import_dataset),
-            ("导入图片", self.import_images),
-            ("导入视频", self.import_video),
-            ("单个标注", self.import_labels),
-            ("批量标注", self.import_label_folder),
-            ("导入模型", self.import_model),
-            ("导出 ONNX", self.export_onnx),
-            ("设置", self.show_settings),
-            ("训练", self.start_training),
-            ("摄像机", self.open_camera),
-            ("截图", self.begin_capture),
-            ("使用引导", self.show_guide),
-        ):
-            button = QPushButton(title)
-            button.clicked.connect(callback)
-            row = toolbar if callback in (
-                self.import_dataset, self.import_images, self.import_video,
-                self.import_labels, self.import_label_folder, self.import_model,
-            ) else actions
-            row.addWidget(button)
-            if callback == self.export_onnx:
-                editor.export_button = button
-                button.setEnabled(self.onnx_worker is None)
-        editor.layout().insertLayout(0, toolbar)
-        editor.layout().insertLayout(1, actions)
+        editor.images_dropped.connect(self._import_dropped_images)
+        editor.file_strip = strip = ToolStrip()
+        strip.button("folder", "导入数据集", self.import_dataset, accent=True, priority=6)
+        strip.button("image", "导入图片", self.import_images, priority=4)
+        strip.button("video", "导入视频", self.import_video, priority=2)
 
-        navigation = QHBoxLayout()
-        navigation.setSpacing(12)
-        navigation.addStretch()
+        def dropdown(symbol, title):
+            button = strip.button(symbol, title, priority=5)
+            menu = QMenu(button)
+            button.setPopupMode(button.ToolButtonPopupMode.InstantPopup)
+            button.setMenu(menu)
+            return menu
+
+        labels = dropdown("tag", "标签")
+        labels.addAction("导入当前标签", self.import_labels)
+        labels.addAction("导入标签目录", self.import_label_folder)
+        strip.separator()
+        strip.button("capture", "截图", self.begin_capture, priority=3)
+        strip.button("camera", "摄像机", self.open_camera, priority=3)
+        strip.separator()
+        models = dropdown("model", "模型")
+        models.addAction("导入模型", self.import_model)
+        editor.export_button = models.addAction("导出 ONNX", self.export_onnx)
+        editor.export_button.setEnabled(self.onnx_worker is None)
+        strip.button("config", "生成配置", self.generate_config, priority=5)
+        strip.button("train", "训练", self.start_training, priority=4)
+        strip.row.addStretch()
+        strip.button("settings", "设置", self.show_settings)
+        strip.button("help", "使用引导", self.show_guide)
+        editor.layout().insertWidget(0, strip)
+        editor.save_all_button.clicked.connect(self.save_all_edits)
+        editor.save_all_button.show()
+
+        editor.navigation = QWidget()
+        navigation = QHBoxLayout(editor.navigation)
+        navigation.setContentsMargins(0, 0, 0, 0)
+        navigation.setSpacing(5)
+        editor.page_counter = QLabel()
         editor.neighbors = []
         for step in (-1, 1):
             button = QPushButton()
+            button.setIcon(icon("previous" if step < 0 else "next"))
+            button.setStyleSheet("padding: 3px 6px;")
+            button.setAutoDefault(False)
             button.clicked.connect(lambda _checked=False, step=step: self.navigate_image(step))
             preview = QLabel()
-            preview.setFixedSize(128, 64)
+            preview.setFixedSize(54, 32)
             preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            preview.setStyleSheet("background: #e7ebf2; color: #4b586f; border-radius: 6px;")
-            navigation.addWidget(button)
-            navigation.addWidget(preview)
+            preview.setStyleSheet("background: #e7ebf2; color: #4b586f; border-radius: 4px;")
+            if step < 0:
+                navigation.addWidget(button)
+                navigation.addWidget(preview)
+                navigation.addWidget(editor.page_counter)
+            else:
+                navigation.addWidget(preview)
+                navigation.addWidget(button)
             editor.neighbors.append((step, button, preview))
-        navigation.addStretch()
-        editor.layout().insertLayout(2, navigation)
+        editor.status_row.insertWidget(0, editor.navigation)
         self._configure_navigation_keys(self.settings.get("shortcuts", {}))
         self._refresh_neighbors()
 
@@ -1149,7 +1244,8 @@ class AppController(QObject):
             editor.neighbors, ("previous_image", "next_image"), ("上一张", "下一张")
         ):
             sequence = keys[name]
-            button.setText(f"{title} ({sequence})")
+            button.setText(title)
+            button.setToolTip(f"{title} ({sequence})")
             shortcut = QShortcut(QKeySequence(sequence), editor)
             shortcut.activated.connect(button.click)
             editor.navigation_keys.append(shortcut)
@@ -1232,11 +1328,18 @@ class AppController(QObject):
         if self.editor.source_label_path is not None:
             self._save_dataset_label(payload)
             return
+        self.editor.finish_edit()
+        history = self.editor.edit_history
+        if history.sample_label_path and history.sample_label_path.is_file() and not history.dirty:
+            self.editor._update_save_status()
+            return
         task = payload["task"]
         rotated = task == "detect" and any(annotation.get("angle", 0) for annotation in payload["annotations"])
         output_task = "obb" if rotated else task
         directory = {"segment": "seg"}.get(task, task)
         collection = "datasets_obb" if rotated else "datasets1"
+        if task == "pose" and payload["annotations"]:
+            collection = f"datasets_{len(payload['annotations'][0]['keypoints'])}x{payload.get('pose_dims', 3)}"
         destination = self.dataset_dir / directory / collection
         try:
             sample_id = save_sample(
@@ -1249,6 +1352,7 @@ class AppController(QObject):
                 payload["homography"],
                 self.settings["classes"],
                 payload["perspective_target"],
+                pose_dims=payload.get("pose_dims", 3),
             )
         except (OSError, ValueError, cv2.error) as error:
             QMessageBox.critical(self.editor, "保存失败", f"数据未能完整保存：{error}")
@@ -1258,6 +1362,7 @@ class AppController(QObject):
         )
         continue_capture = self.settings["continuous_capture"]
         persistent = getattr(self.editor, "persistent_workspace", False)
+        self.last_sample_root = destination
         self.editor.edit_history.sample_label_path = destination / "labels" / f"{sample_id}.txt"
         self.editor.mark_saved()
         if continue_capture and not persistent:
@@ -1270,8 +1375,27 @@ class AppController(QObject):
         if file not in self.source_labels:
             QMessageBox.warning(editor, "保存失败", "源标签未能读取。请检查标签内容和当前任务模式后重新导入。")
             return
-        original_task, expected = self.source_labels[file]
+        original_task, expected, expected_pose = self.source_labels[file]
+        editor.finish_edit()
         task = payload["task"]
+        if task == "pose":
+            try:
+                if read_pose_bytes(path) != expected_pose:
+                    raise ValueError("透视辅助文件 .pose.json 已在其他程序中修改，请重新导入后再保存。")
+            except (OSError, ValueError) as error:
+                QMessageBox.warning(editor, "保存源标签失败", str(error))
+                return
+        # Opening a label can round coordinates or refit an OBB. A no-op
+        # save must preserve the original bytes and any existing sidecar.
+        if expected is not None and editor.edit_history.has_saved_label and not editor.edit_history.dirty:
+            try:
+                if path.read_bytes() != expected:
+                    raise ValueError("源标签已在其他程序中修改，请重新导入后再保存。")
+            except (OSError, ValueError) as error:
+                QMessageBox.warning(editor, "保存源标签失败", str(error))
+                return
+            editor._update_save_status()
+            return
         rotated = task == "detect" and any(item.get("angle", 0) for item in payload["annotations"])
         export_task = "obb" if rotated or (task == "detect" and original_task == "obb") else task
         if expected and original_task != export_task:
@@ -1279,12 +1403,21 @@ class AppController(QObject):
             return
         try:
             height, width = editor.image.shape[:2]
-            content = encode_yolo_labels(payload["annotations"], export_task, width, height)
+            content = encode_yolo_labels(payload["annotations"], export_task, width, height,
+                                         pose_dims=payload.get("pose_dims", 3))
             original = save_source_label(path, expected, content)
         except (ValueError, OSError) as error:
             QMessageBox.warning(editor, "保存源标签失败", str(error))
             return
-        self.source_labels[file] = (export_task, original)
+        self.source_labels[file] = (export_task, original, expected_pose)
+        if export_task == "pose":
+            try:
+                updated = save_pose_details(path, original, payload["annotations"], expected=expected_pose,
+                                            pose_dims=payload.get("pose_dims", 3))
+                self.source_labels[file] = (export_task, original, updated)
+            except (OSError, ValueError) as error:
+                QMessageBox.warning(editor, "保存辅助信息失败", f"YOLO 标签已保存，透视辅助信息未保存：{error}")
+                return
         editor.mark_saved()
         self.tray.showMessage("LabelingCapture", f"已保存源标签 {path.name}", QSystemTrayIcon.MessageIcon.Information, 2500)
 
@@ -1415,6 +1548,9 @@ class AppController(QObject):
                 self.dataset_dir,
                 initial_task=self.settings.get("last_task", "detect"),
             )
+            dialog.generate_requested.connect(lambda: self.generate_config(training=True))
+            if self.generated_config:
+                self._apply_generated_config(dialog)
             dialog.start_requested.connect(self._begin_training)
             dialog.stop_requested.connect(self._stop_training)
             self.training_dialog = dialog

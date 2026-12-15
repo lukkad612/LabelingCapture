@@ -48,11 +48,17 @@ datas = [
     (str(project_dir / "LICENSE"), "."),
     (str(project_dir / "THIRD_PARTY_NOTICES.md"), "."),
     (str(project_dir / "picture" / "guider.jpg"), "picture"),
+    (str(project_dir / "picture" / "guide" / "*.png"), "picture/guide"),
 ]
 if icon_path.is_file():
     datas.append((str(icon_path), "picture"))
 datas.extend(model_sources)
-for distribution in ("ultralytics", "onnx", "PySide6", "PySide6_Essentials", "PySide6_Addons", "shiboken6"):
+for distribution in (
+    "ultralytics", "ultralytics-platform", "ultralytics-thop", "onnx", "opencv-python",
+    "PySide6", "PySide6_Essentials", "PySide6_Addons", "shiboken6", "pynput", "mss",
+    "torch", "torchvision", "numpy", "matplotlib", "pillow", "requests", "PyYAML",
+    "psutil", "polars", "protobuf", "ml_dtypes", "six", "certifi", "urllib3",
+):
     try:
         datas.extend(copy_metadata(distribution))
     except PackageNotFoundError:

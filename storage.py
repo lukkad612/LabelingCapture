@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 from datetime import datetime
 from pathlib import Path
@@ -12,6 +13,8 @@ import numpy as np
 
 from geometry import rotated_box_points
 from naming import numbered_output
+from perspective import validate_plan
+from label_schema import validate_pose
 
 
 def _normalized_box(
@@ -37,6 +40,7 @@ def encode_yolo_labels(
     task: str,
     width: int,
     height: int,
+    pose_dims: int = 3,
 ) -> str:
     lines: list[str] = []
     if task == "obb":
@@ -75,6 +79,10 @@ def encode_yolo_labels(
             lines.append(" ".join(values))
         return "\n".join(lines) + ("\n" if lines else "")
 
+    # The low-level XYV encoder supports explicit padding. UI saves validate
+    # each object first, so they never add missing points implicitly.
+    if task == "pose" and (pose_dims != 3 or (annotations and not any(a.get("keypoints") for a in annotations))):
+        validate_pose(annotations, pose_dims)
     keypoint_count = max(
         (len(annotation.get("keypoints", [])) for annotation in annotations),
         default=0,
@@ -91,13 +99,11 @@ def encode_yolo_labels(
                     values.extend(("0", "0", "0"))
                     continue
                 x, y = point
-                values.extend(
-                    (
-                        f"{min(max(x / width, 0.0), 1.0):.8f}",
-                        f"{min(max(y / height, 0.0), 1.0):.8f}",
-                        "1" if index < len(visibility) and visibility[index] == 1 else "2",
-                    )
-                )
+                if not (0 <= x <= width and 0 <= y <= height):
+                    raise ValueError(f"P{index+1} 超出图片范围。")
+                values.extend((f"{x/width:.8f}", f"{y/height:.8f}"))
+                if pose_dims == 3:
+                    values.append("1" if index < len(visibility) and visibility[index] == 1 else "2")
         lines.append(" ".join(values))
     return "\n".join(lines) + ("\n" if lines else "")
 
@@ -130,11 +136,14 @@ def save_sample(
     annotations: list[dict[str, Any]],
     source_points: np.ndarray,
     target_points: np.ndarray,
-    homography: np.ndarray,
+    homography: np.ndarray | None,
     classes: list[str],
     perspective_target: dict[str, Any] | None = None,
+    pose_dims: int = 3,
 ) -> str:
     height, width = image_rgb.shape[:2]
+    if task == "pose":
+        validate_pose(annotations, pose_dims)
     timestamp = datetime.now().astimezone().isoformat(timespec="milliseconds")
     with numbered_output(dataset_dir, "sample_", ("images", "labels", "meta")) as sample_id:
         paths = {
@@ -156,20 +165,25 @@ def save_sample(
                 "point_order": ["top_left", "top_right", "bottom_right", "bottom_left"],
                 "source_points": np.asarray(source_points, dtype=float).tolist(),
                 "target_points": np.asarray(target_points, dtype=float).tolist(),
-                "homography": np.asarray(homography, dtype=float).tolist(),
+                "homography": None if homography is None else np.asarray(homography, dtype=float).tolist(),
                 "target": perspective_target,
             },
             "classes": [{"id": index, "name": name} for index, name in enumerate(classes)],
             "annotations": annotations,
         }
         payloads = {
-            paths["labels"]: encode_yolo_labels(annotations, task, width, height).encode(
+            paths["labels"]: encode_yolo_labels(annotations, task, width, height, pose_dims).encode(
                 "utf-8"
             ),
             paths["meta"]: (json.dumps(meta, ensure_ascii=False, indent=2) + "\n").encode(
                 "utf-8"
             ),
         }
+        if task == "pose":
+            sidecar = paths["labels"].with_suffix(".pose.json")
+            if sidecar.exists():
+                raise FileExistsError(f"辅助文件已存在：{sidecar}")
+            payloads[sidecar] = _pose_content(payloads[paths["labels"]], annotations, pose_dims).encode("utf-8")
         written: list[Path] = []
         temporary: list[Path] = []
         try:
@@ -182,7 +196,7 @@ def save_sample(
                 tmp = target.with_suffix(target.suffix + ".tmp")
                 temporary.append(tmp)
                 tmp.write_bytes(payload)
-            for tmp, target in zip(temporary, paths.values()):
+            for tmp, target in zip(temporary, [paths["images"], *payloads]):
                 os.replace(tmp, target)
                 written.append(target)
         except OSError:
@@ -192,3 +206,59 @@ def save_sample(
                 path.unlink(missing_ok=True)
             raise
         return sample_id
+
+
+def _pose_content(label_bytes: bytes, annotations: list[dict], pose_dims=3) -> str:
+    return json.dumps({
+        "kpt_shape": [len(annotations[0]["keypoints"]), pose_dims] if annotations else None,
+        "version": 2, "label_sha256": hashlib.sha256(label_bytes).hexdigest(),
+        "annotations": [{key: annotation.get(key, default) for key, default in (
+            ("perspective_source", []), ("perspective_target", []), ("pose_closed", True),
+            ("calibration", None)
+        )} for annotation in annotations],
+    }, ensure_ascii=False, indent=2) + "\n"
+
+
+def read_pose_bytes(label: Path) -> bytes | None:
+    try:
+        return label.with_suffix(".pose.json").read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def save_pose_details(label: Path, label_bytes: bytes, annotations: list[dict],
+                      *, expected: bytes | None, pose_dims=3) -> bytes:
+    return save_source_label(label.with_suffix(".pose.json"), expected, _pose_content(label_bytes, annotations, pose_dims))
+
+
+def load_pose_details(label: Path, label_bytes: bytes, count: int) -> list[dict]:
+    return parse_pose_details(read_pose_bytes(label), label_bytes, count)
+
+
+def parse_pose_details(raw: bytes | None, label_bytes: bytes, count: int) -> list[dict]:
+    if raw is None:
+        return []
+    details = json.loads(raw.decode("utf-8-sig"))
+    if not isinstance(details, dict):
+        raise ValueError("Pose 辅助信息格式无效")
+    if details.get("label_sha256") != hashlib.sha256(label_bytes).hexdigest():
+        return []
+    annotations = details.get("annotations")
+    if not isinstance(annotations, list) or len(annotations) != count:
+        raise ValueError("Pose 辅助信息的目标数量与标签不一致")
+    for item in annotations:
+        if not isinstance(item, dict):
+            raise ValueError("Pose 目标辅助信息格式无效")
+        if item.get("calibration") is not None:
+            item["calibration"] = validate_plan(item["calibration"])
+        for key in ("perspective_source", "perspective_target"):
+            value = item.get(key, [])
+            if not isinstance(value, list):
+                raise ValueError("无效的 Pose 透视辅助点")
+            if value:
+                array = np.asarray(value, dtype=float)
+                if array.shape != (4, 2) or not np.isfinite(array).all():
+                    raise ValueError("无效的 Pose 透视辅助点")
+        if not isinstance(item.get("pose_closed", True), bool):
+            raise ValueError("无效的 Pose 连线设置")
+    return annotations

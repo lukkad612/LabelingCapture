@@ -229,6 +229,88 @@ def training_model_path(family: str, scale: str, task: str, custom: str = "") ->
     return Path(f"{family}{scale}{suffix}.pt")
 
 
+def _training_images(entry):
+    from dataset_config import IMAGE_SUFFIXES
+    path = Path(entry)
+    if path.is_dir():
+        yield from (p for p in path.rglob("*") if p.suffix.lower() in IMAGE_SUFFIXES and p.is_file())
+    elif path.suffix.lower() == ".txt":
+        for line in path.read_text(encoding="utf-8-sig").splitlines():
+            if line.strip() and Path(line.strip()).suffix.lower() in IMAGE_SUFFIXES:
+                yield path.parent / line.strip()
+
+
+def prepare_training_paths(data, temporary, should_stop=None, log_callback=None):
+    """Ultralytics infers labels by replacing the literal images directory."""
+    from dataset_config import image_folder, label_folders, needs_yolo_layout, paired_label
+
+    result = dict(data)
+    folders = {}
+    for split in ("train", "val", "test", "minival"):
+        entries = data.get(split)
+        if not entries:
+            continue
+        pairs = []
+        for entry in entries if isinstance(entries, list) else [entries]:
+            for image in _training_images(entry):
+                if should_stop and should_stop():
+                    raise TrainingStopped()
+                folder = image_folder(image.parent)
+                if folder and folder not in folders:
+                    folders[folder] = label_folders(folder.parent)
+                label = paired_label(image, folder, folders.get(folder))
+                pairs.append((image, label))
+        if not any(needs_yolo_layout(*pair) for pair in pairs):
+            continue
+        if log_callback:
+            log_callback(f"{split} · 正在临时复制 {len(pairs)} 张图片及对应标签，训练结束后自动清理。")
+        images = temporary / "images" / split
+        labels = temporary / "labels" / split
+        images.mkdir(parents=True)
+        labels.mkdir(parents=True)
+        for i, (image, label) in enumerate(pairs):
+            if should_stop and should_stop():
+                raise TrainingStopped()
+            shutil.copyfile(image, images / f"{i:08d}{image.suffix}")
+            if label.is_file():
+                shutil.copyfile(label, labels / f"{i:08d}.txt")
+        result[split] = str(images)
+    return result
+
+
+def check_pose_training(data, should_stop=None):
+    """Inspect exactly the training/validation paths resolved from the YAML."""
+    from dataset_config import paired_label, _check_row
+
+    shape = data.get("kpt_shape")
+    if (not isinstance(shape, (list, tuple)) or len(shape) != 2 or
+            not all(type(x) is int for x in shape) or shape[0] <= 0 or shape[1] not in (2, 3)):
+        raise ValueError("姿态训练需要 kpt_shape。请用「生成配置」检查点数及 XY / XYV 格式。")
+    k, dims = shape
+    nc = len(data.get("names") or []) or data.get("nc", 0)
+
+    for split in ("train", "val"):
+        paths = data.get(split, [])
+        for path in paths if isinstance(paths, list) else [paths]:
+            for image in _training_images(path):
+                if should_stop and should_stop():
+                    raise TrainingStopped()
+                label = paired_label(image)
+                if not label.is_file():
+                    continue
+                for number, row in enumerate(label.read_text(encoding="utf-8-sig").splitlines(), 1):
+                    if not row.strip():
+                        continue
+                    try:
+                        fields = len(row.split())
+                        if fields != 5+k*dims:
+                            reason = "只有检测框，请补充训练关键点或改用 detect。" if fields==5 else "请重新检查 YAML。"
+                            raise ValueError(f"kpt_shape 为 {list(shape)}，应有 {5+k*dims} 列，实际 {fields} 列。{reason}")
+                        _check_row(row, "pose", nc, dims)
+                    except ValueError as error:
+                        raise ValueError(f"{label} 第 {number} 行 · {error}") from None
+
+
 def train_model(
     data_yaml: Path,
     model_path: Path,
@@ -250,6 +332,9 @@ def train_model(
     YOLO = _import_yolo("训练")
     if not data_yaml.is_file():
         raise FileNotFoundError(f"找不到数据集配置：{data_yaml}")
+    resolved_data = resolve_dataset_config(data_yaml)
+    if expected_task == "pose":
+        check_pose_training(resolved_data, should_stop)
     builtin_obb = model_path == Path("yolo11n-obb.yaml")
     if not model_path.is_file() and not builtin_obb:
         if model_path.parent != Path(".") or not re.fullmatch(
@@ -327,7 +412,8 @@ def train_model(
 
         with TemporaryDirectory(prefix="labeling-train-") as temporary:
             resolved_yaml = Path(temporary) / data_yaml.name
-            YAML.save(resolved_yaml, resolve_dataset_config(data_yaml))
+            prepared = prepare_training_paths(resolved_data, Path(temporary), should_stop, log_callback)
+            YAML.save(resolved_yaml, prepared)
             model.train(data=str(resolved_yaml), **train_kwargs)
     finally:
         if handler is not None:
