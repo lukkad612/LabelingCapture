@@ -1,0 +1,17 @@
+# Python 3.14.7 (Windows AMD64)
+ultralytics==8.4.208
+ultralytics-platform==0.1.108
+ultralytics-thop==2.2.5
+pynput==1.8.2
+PySide6-Essentials==6.12.0
+shiboken6==6.12.0
+numpy==2.5.4
+opencv-python==5.0.0.93
+mss==10.2.0
+torch==2.15.0
+torchvision==0.29.2
+onnx==1.23.2
+protobuf==7.36.2
+ml_dtypes==0.6.0
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.9
